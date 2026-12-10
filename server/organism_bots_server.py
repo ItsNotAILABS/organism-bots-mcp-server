@@ -10,15 +10,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from runtime.lineages import LineageRuntime
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from runtime.lineages import LineageRuntime
 REGISTRY_PATH = ROOT / "organism-bots.registry.json"
 MCP_PATH = ROOT / "mcp" / "organism-bots.mcp.json"
 
@@ -73,7 +76,7 @@ class OrganismState:
             "time": utc_now(),
             "bot_count": len(self.bots),
             "lineage_count": len(self.lineages.lineages),
-            "active_agent_count": len(self.lineages.agents),
+            "active_agent_count": len(self.lineages.list_agents()["agents"]),
             "tool_count": len(self.manifest.get("tools", [])),
             "execution_boundary": "no_arbitrary_host_execution",
         }
@@ -199,6 +202,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"tools": self.state.manifest.get("tools", [])})
         elif path == "/lineages":
             self.send_json(200, self.state.lineages.list_lineages())
+        elif path == "/lineage-agents":
+            self.send_json(200, self.state.lineages.list_agents())
+        elif path.startswith("/lineage-receipts/"):
+            agent_id = path.removeprefix("/lineage-receipts/").strip("/")
+            status, payload = self.state.lineages.receipts_for_agent(agent_id)
+            self.send_json(status, payload)
         elif path.startswith("/lineage-agents/"):
             agent_id = path.removeprefix("/lineage-agents/").strip("/")
             status, payload = self.state.lineages.get_agent(agent_id)
@@ -218,7 +227,9 @@ class Handler(BaseHTTPRequestHandler):
                         "/tools",
                         "/bots/{bot_id}",
                         "/lineages",
+                        "/lineage-agents",
                         "/lineage-agents/{agent_id}",
+                        "/lineage-receipts/{agent_id}",
                         "/tasks",
                         "/route",
                         "/readiness",
@@ -227,6 +238,8 @@ class Handler(BaseHTTPRequestHandler):
                         "/lineage-checkpoint",
                         "/lineage-resurrect",
                         "/lineage-authorize",
+                    "/lineage-grant",
+                    "/lineage-revoke",
                     ],
                 },
             )
@@ -261,6 +274,10 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = self.state.lineages.resurrect(body)
         elif path == "/lineage-authorize":
             status, payload = self.state.lineages.authorize(body)
+        elif path == "/lineage-grant":
+            status, payload = self.state.lineages.grant_capability(body)
+        elif path == "/lineage-revoke":
+            status, payload = self.state.lineages.revoke_capability(body)
         else:
             status, payload = 404, {
                 "status": "not_found",
