@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """NOVA Organism Bots MCP development server.
 
-This is the first runnable substrate for the registry. It does not execute
-arbitrary external code. It loads the registry, exposes health/discovery
-endpoints, and creates deterministic task receipts that can later be persisted
-or handed to proof storage.
+The service exposes governed bot discovery plus the composable lineage runtime.
+It never executes arbitrary host code directly. Lineage endpoints make lifecycle
+and authority decisions explicit and return hash-linked receipts.
 """
 from __future__ import annotations
 
@@ -16,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from runtime.lineages import LineageRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PATH = ROOT / "organism-bots.registry.json"
@@ -63,6 +64,7 @@ class OrganismState:
         self.registry = load_json(REGISTRY_PATH)
         self.manifest = load_json(MCP_PATH)
         self.bots = {bot["id"]: bot for bot in self.registry.get("bots", [])}
+        self.lineages = LineageRuntime()
 
     def health(self) -> dict[str, Any]:
         return {
@@ -70,7 +72,10 @@ class OrganismState:
             "service": "nova-organism-bots-mcp",
             "time": utc_now(),
             "bot_count": len(self.bots),
+            "lineage_count": len(self.lineages.lineages),
+            "active_agent_count": len(self.lineages.agents),
             "tool_count": len(self.manifest.get("tools", [])),
+            "execution_boundary": "no_arbitrary_host_execution",
         }
 
     def describe_bot(self, bot_id: str) -> tuple[int, dict[str, Any]]:
@@ -104,7 +109,11 @@ class OrganismState:
         bot_id = request.get("bot_id")
         target_level = request.get("target_level", "L3")
         if bot_id not in self.bots:
-            return 404, {"status": "rejected", "reason": "unknown_bot_id", "known_bots": sorted(self.bots)}
+            return 404, {
+                "status": "rejected",
+                "reason": "unknown_bot_id",
+                "known_bots": sorted(self.bots),
+            }
         bot = self.bots[bot_id]
         gaps = ["persistent receipt storage", "replay fixture", "CI validation"]
         if target_level == "L4":
@@ -159,7 +168,7 @@ class OrganismState:
 class Handler(BaseHTTPRequestHandler):
     state: OrganismState
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A003 - stdlib API name
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A003
         print(f"[{utc_now()}] {self.address_string()} {format % args}")
 
     def send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -167,6 +176,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -174,10 +184,12 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
             return {}
+        if length > 1_000_000:
+            raise ValueError("request_body_too_large")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
-    def do_GET(self) -> None:  # noqa: N802 - stdlib API name
+    def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if path == "/health":
             self.send_json(200, self.state.health())
@@ -185,19 +197,52 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, self.state.registry)
         elif path == "/tools":
             self.send_json(200, {"tools": self.state.manifest.get("tools", [])})
+        elif path == "/lineages":
+            self.send_json(200, self.state.lineages.list_lineages())
+        elif path.startswith("/lineage-agents/"):
+            agent_id = path.removeprefix("/lineage-agents/").strip("/")
+            status, payload = self.state.lineages.get_agent(agent_id)
+            self.send_json(status, payload)
         elif path.startswith("/bots/"):
             bot_id = path.removeprefix("/bots/").strip("/")
             status, payload = self.state.describe_bot(bot_id)
             self.send_json(status, payload)
         else:
-            self.send_json(404, {"status": "not_found", "paths": ["/health", "/registry", "/tools", "/bots/{bot_id}", "/tasks", "/route", "/readiness"]})
+            self.send_json(
+                404,
+                {
+                    "status": "not_found",
+                    "paths": [
+                        "/health",
+                        "/registry",
+                        "/tools",
+                        "/bots/{bot_id}",
+                        "/lineages",
+                        "/lineage-agents/{agent_id}",
+                        "/tasks",
+                        "/route",
+                        "/readiness",
+                        "/lineage-agents",
+                        "/lineage-transition",
+                        "/lineage-checkpoint",
+                        "/lineage-resurrect",
+                        "/lineage-authorize",
+                    ],
+                },
+            )
 
-    def do_POST(self) -> None:  # noqa: N802 - stdlib API name
+    def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
             body = self.read_json_body()
         except json.JSONDecodeError as exc:
-            self.send_json(400, {"status": "rejected", "reason": "invalid_json", "detail": str(exc)})
+            self.send_json(
+                400,
+                {"status": "rejected", "reason": "invalid_json", "detail": str(exc)},
+            )
+            return
+        except ValueError as exc:
+            self.send_json(413, {"status": "rejected", "reason": str(exc)})
             return
 
         if path == "/tasks":
@@ -206,13 +251,37 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = self.state.route_plan(body)
         elif path == "/readiness":
             status, payload = self.state.readiness_report(body)
+        elif path == "/lineage-agents":
+            status, payload = self.state.lineages.instantiate(body)
+        elif path == "/lineage-transition":
+            status, payload = self.state.lineages.transition(body)
+        elif path == "/lineage-checkpoint":
+            status, payload = self.state.lineages.checkpoint(body)
+        elif path == "/lineage-resurrect":
+            status, payload = self.state.lineages.resurrect(body)
+        elif path == "/lineage-authorize":
+            status, payload = self.state.lineages.authorize(body)
         else:
-            status, payload = 404, {"status": "not_found", "paths": ["/tasks", "/route", "/readiness"]}
+            status, payload = 404, {
+                "status": "not_found",
+                "paths": [
+                    "/tasks",
+                    "/route",
+                    "/readiness",
+                    "/lineage-agents",
+                    "/lineage-transition",
+                    "/lineage-checkpoint",
+                    "/lineage-resurrect",
+                    "/lineage-authorize",
+                ],
+            }
         self.send_json(status, payload)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the NOVA Organism Bots MCP development server")
+    parser = argparse.ArgumentParser(
+        description="Run the NOVA Organism Bots MCP development server"
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
@@ -220,7 +289,9 @@ def main() -> None:
     Handler.state = OrganismState()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"NOVA Organism Bots MCP server listening on http://{args.host}:{args.port}")
-    print("Available paths: /health, /registry, /tools, /bots/{bot_id}, POST /tasks, POST /route, POST /readiness")
+    print(
+        "Lineage runtime enabled; arbitrary host execution remains outside this service."
+    )
     server.serve_forever()
 
 
