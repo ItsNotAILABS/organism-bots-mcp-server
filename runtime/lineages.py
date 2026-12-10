@@ -1,13 +1,16 @@
 """Governed runtime for composable agent lineages.
 
-The runtime separates identity, lifecycle, embodiment, persistence traits,
-and authority. It never executes host actions itself; it evaluates whether a
-capability is admissible and emits hash-linked receipts.
+Identity, lifecycle, embodiment, persistence traits and causal authority are
+separate dimensions. State and receipts are persisted in SQLite so restart
+recovery is real. This module never executes host actions itself.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sqlite3
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +19,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 LINEAGE_REGISTRY = ROOT / "registries" / "agent-lineages.registry.json"
+DEFAULT_DB_PATH = ROOT / "var" / "lineage-runtime.sqlite3"
 
 VALID_STATES = {"active", "dormant", "degraded", "terminated", "resurrecting"}
 NON_PRIVILEGED_STATES = {"dormant", "degraded", "terminated", "resurrecting"}
@@ -53,17 +57,78 @@ class AgentRecord:
 
 
 class LineageRuntime:
-    def __init__(self, registry_path: Path = LINEAGE_REGISTRY) -> None:
+    """Persistent lifecycle and authority runtime for recovered agent lineages."""
+
+    def __init__(
+        self,
+        registry_path: Path = LINEAGE_REGISTRY,
+        db_path: Path | None = None,
+    ) -> None:
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
         self.registry = registry
         self.lineages = {item["id"]: item for item in registry.get("lineages", [])}
-        self.agents: dict[str, AgentRecord] = {}
+        configured = os.environ.get("ORGANISM_BOTS_STATE_DB")
+        self.db_path = Path(configured) if configured else (db_path or DEFAULT_DB_PATH)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS agents (
+                    agent_id TEXT PRIMARY KEY,
+                    traits_json TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    memory_anchor TEXT NOT NULL,
+                    capabilities_json TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    last_receipt_hash TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS receipts (
+                    receipt_hash TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(agent_id) REFERENCES agents(agent_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_receipts_agent
+                ON receipts(agent_id, created_at);
+                """
+            )
 
     def list_lineages(self) -> dict[str, Any]:
         return {
             "schema": "nova.organism_agent_lineages.v1",
             "status": "ok",
             "lineages": list(self.lineages.values()),
+        }
+
+    def list_agents(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT agent_id FROM agents ORDER BY created_at, agent_id"
+            ).fetchall()
+        agents = [asdict(self._load_agent(row["agent_id"])) for row in rows]
+        return {
+            "schema": "nova.organism.lineage_agents.v1",
+            "status": "ok",
+            "agents": agents,
         }
 
     def instantiate(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -85,13 +150,6 @@ class LineageRuntime:
             }
 
         agent_id = str(request.get("agent_id") or f"agt-{uuid4().hex[:16]}")
-        if agent_id in self.agents:
-            return 409, {
-                "status": "rejected",
-                "reason": "agent_id_exists",
-                "agent_id": agent_id,
-            }
-
         capabilities = sorted(set(str(x) for x in request.get("capabilities", [])))
         record = AgentRecord(
             agent_id=agent_id,
@@ -100,21 +158,36 @@ class LineageRuntime:
             memory_anchor=str(request.get("memory_anchor", "volatile")),
             capabilities=capabilities,
         )
-        self.agents[agent_id] = record
-        receipt = self._receipt("instantiate", record, {"requested_traits": traits})
-        return 201, {"status": "created", "agent": asdict(record), "receipt": receipt}
+
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if existing:
+                return 409, {
+                    "status": "rejected",
+                    "reason": "agent_id_exists",
+                    "agent_id": agent_id,
+                }
+            self._save_agent(conn, record)
+            receipt = self._receipt(
+                conn, "instantiate", record, {"requested_traits": traits}
+            )
+
+        return 201, {
+            "status": "created",
+            "agent": asdict(record),
+            "receipt": receipt,
+        }
 
     def get_agent(self, agent_id: str) -> tuple[int, dict[str, Any]]:
-        record = self.agents.get(agent_id)
+        record = self._load_agent(agent_id)
         if not record:
             return 404, {"status": "not_found", "agent_id": agent_id}
         return 200, {"status": "ok", "agent": asdict(record)}
 
     def transition(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        record = self.agents.get(str(request.get("agent_id", "")))
-        if not record:
-            return 404, {"status": "rejected", "reason": "unknown_agent_id"}
-
+        agent_id = str(request.get("agent_id", ""))
         target = str(request.get("target_state", "")).lower()
         if target not in VALID_STATES:
             return 400, {
@@ -123,25 +196,36 @@ class LineageRuntime:
                 "valid_states": sorted(VALID_STATES),
             }
 
-        previous = record.state
-        record.state = target
-        revoked: list[str] = []
-        if target in NON_PRIVILEGED_STATES:
-            revoked = [c for c in record.capabilities if c in PRIVILEGED_CAPABILITIES]
-            record.capabilities = [
-                c for c in record.capabilities if c not in PRIVILEGED_CAPABILITIES
-            ]
+        with self._lock, self._connect() as conn:
+            record = self._load_agent(agent_id, conn)
+            if not record:
+                return 404, {"status": "rejected", "reason": "unknown_agent_id"}
 
-        receipt = self._receipt(
-            "transition",
-            record,
-            {
-                "from_state": previous,
-                "to_state": target,
-                "reason": request.get("reason", ""),
-                "revoked_capabilities": revoked,
-            },
-        )
+            previous = record.state
+            record.state = target
+            revoked: list[str] = []
+            if target in NON_PRIVILEGED_STATES:
+                revoked = [
+                    c for c in record.capabilities if c in PRIVILEGED_CAPABILITIES
+                ]
+                record.capabilities = [
+                    c for c in record.capabilities
+                    if c not in PRIVILEGED_CAPABILITIES
+                ]
+
+            self._save_agent(conn, record)
+            receipt = self._receipt(
+                conn,
+                "transition",
+                record,
+                {
+                    "from_state": previous,
+                    "to_state": target,
+                    "reason": request.get("reason", ""),
+                    "revoked_capabilities": revoked,
+                },
+            )
+
         return 200, {
             "status": "transitioned",
             "agent": asdict(record),
@@ -149,18 +233,22 @@ class LineageRuntime:
         }
 
     def checkpoint(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        record = self.agents.get(str(request.get("agent_id", "")))
-        if not record:
-            return 404, {"status": "rejected", "reason": "unknown_agent_id"}
+        agent_id = str(request.get("agent_id", ""))
+        with self._lock, self._connect() as conn:
+            record = self._load_agent(agent_id, conn)
+            if not record:
+                return 404, {"status": "rejected", "reason": "unknown_agent_id"}
 
-        snapshot = asdict(record)
-        snapshot["checkpoint_time"] = utc_now()
-        checkpoint_id = stable_hash(snapshot)[:24]
-        receipt = self._receipt(
-            "checkpoint",
-            record,
-            {"checkpoint_id": checkpoint_id},
-        )
+            snapshot = asdict(record)
+            snapshot["checkpoint_time"] = utc_now()
+            checkpoint_id = stable_hash(snapshot)[:24]
+            receipt = self._receipt(
+                conn,
+                "checkpoint",
+                record,
+                {"checkpoint_id": checkpoint_id, "snapshot_hash": stable_hash(snapshot)},
+            )
+
         return 200, {
             "status": "checkpointed",
             "checkpoint": {
@@ -172,42 +260,102 @@ class LineageRuntime:
 
     def resurrect(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         agent_id = str(request.get("agent_id", ""))
-        record = self.agents.get(agent_id)
-        if not record:
-            return 404, {"status": "rejected", "reason": "unknown_agent_id"}
-        if "undead" not in record.traits and "phoenix" not in record.traits:
-            return 409, {
-                "status": "rejected",
-                "reason": "lineage_not_resurrectable",
-            }
-        if record.state not in {"terminated", "dormant", "degraded"}:
-            return 409, {
-                "status": "rejected",
-                "reason": "agent_not_in_resurrectable_state",
-                "state": record.state,
-            }
+        with self._lock, self._connect() as conn:
+            record = self._load_agent(agent_id, conn)
+            if not record:
+                return 404, {"status": "rejected", "reason": "unknown_agent_id"}
+            if "undead" not in record.traits and "phoenix" not in record.traits:
+                return 409, {
+                    "status": "rejected",
+                    "reason": "lineage_not_resurrectable",
+                }
+            if record.state not in {"terminated", "dormant", "degraded"}:
+                return 409, {
+                    "status": "rejected",
+                    "reason": "agent_not_in_resurrectable_state",
+                    "state": record.state,
+                }
 
-        prior_generation = record.generation
-        record.state = "active"
-        record.generation += 1
-        record.capabilities = []
-        receipt = self._receipt(
-            "resurrect",
-            record,
-            {
-                "from_generation": prior_generation,
-                "to_generation": record.generation,
-                "authority_restored": False,
-            },
-        )
+            prior_generation = record.generation
+            record.state = "active"
+            record.generation += 1
+            record.capabilities = []
+            self._save_agent(conn, record)
+            receipt = self._receipt(
+                conn,
+                "resurrect",
+                record,
+                {
+                    "from_generation": prior_generation,
+                    "to_generation": record.generation,
+                    "authority_restored": False,
+                },
+            )
+
         return 200, {
             "status": "resurrected",
             "agent": asdict(record),
             "receipt": receipt,
         }
 
+    def grant_capability(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        agent_id = str(request.get("agent_id", ""))
+        capability = str(request.get("capability", "")).strip()
+        if not capability:
+            return 400, {"status": "rejected", "reason": "capability_required"}
+
+        with self._lock, self._connect() as conn:
+            record = self._load_agent(agent_id, conn)
+            if not record:
+                return 404, {"status": "rejected", "reason": "unknown_agent_id"}
+            if record.state != "active":
+                return 409, {
+                    "status": "rejected",
+                    "reason": "agent_state_blocks_grant",
+                    "state": record.state,
+                }
+
+            record.capabilities = sorted(set(record.capabilities + [capability]))
+            self._save_agent(conn, record)
+            receipt = self._receipt(
+                conn,
+                "grant_capability",
+                record,
+                {"capability": capability},
+            )
+        return 200, {
+            "status": "granted",
+            "agent": asdict(record),
+            "receipt": receipt,
+        }
+
+    def revoke_capability(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        agent_id = str(request.get("agent_id", ""))
+        capability = str(request.get("capability", "")).strip()
+        if not capability:
+            return 400, {"status": "rejected", "reason": "capability_required"}
+
+        with self._lock, self._connect() as conn:
+            record = self._load_agent(agent_id, conn)
+            if not record:
+                return 404, {"status": "rejected", "reason": "unknown_agent_id"}
+
+            record.capabilities = [c for c in record.capabilities if c != capability]
+            self._save_agent(conn, record)
+            receipt = self._receipt(
+                conn,
+                "revoke_capability",
+                record,
+                {"capability": capability},
+            )
+        return 200, {
+            "status": "revoked",
+            "agent": asdict(record),
+            "receipt": receipt,
+        }
+
     def authorize(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        record = self.agents.get(str(request.get("agent_id", "")))
+        record = self._load_agent(str(request.get("agent_id", "")))
         if not record:
             return 404, {"status": "rejected", "reason": "unknown_agent_id"}
 
@@ -237,8 +385,87 @@ class LineageRuntime:
         payload["decision_hash"] = stable_hash(payload)
         return (200 if allowed else 403), payload
 
+    def receipts_for_agent(self, agent_id: str) -> tuple[int, dict[str, Any]]:
+        record = self._load_agent(agent_id)
+        if not record:
+            return 404, {"status": "not_found", "agent_id": agent_id}
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT payload_json FROM receipts
+                WHERE agent_id = ?
+                ORDER BY rowid ASC
+                """,
+                (agent_id,),
+            ).fetchall()
+        receipts = [json.loads(row["payload_json"]) for row in rows]
+        return 200, {
+            "schema": "nova.organism.lineage_receipts.v1",
+            "status": "ok",
+            "agent_id": agent_id,
+            "receipts": receipts,
+        }
+
+    def _load_agent(
+        self,
+        agent_id: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> AgentRecord | None:
+        owns_conn = conn is None
+        db = conn or self._connect()
+        try:
+            row = db.execute(
+                "SELECT * FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if not row:
+                return None
+            return AgentRecord(
+                agent_id=row["agent_id"],
+                traits=json.loads(row["traits_json"]),
+                body=row["body"],
+                memory_anchor=row["memory_anchor"],
+                capabilities=json.loads(row["capabilities_json"]),
+                state=row["state"],
+                generation=int(row["generation"]),
+                created_at=row["created_at"],
+                last_receipt_hash=row["last_receipt_hash"],
+            )
+        finally:
+            if owns_conn:
+                db.close()
+
+    def _save_agent(self, conn: sqlite3.Connection, record: AgentRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO agents (
+                agent_id, traits_json, body, memory_anchor, capabilities_json,
+                state, generation, created_at, last_receipt_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(agent_id) DO UPDATE SET
+                traits_json = excluded.traits_json,
+                body = excluded.body,
+                memory_anchor = excluded.memory_anchor,
+                capabilities_json = excluded.capabilities_json,
+                state = excluded.state,
+                generation = excluded.generation,
+                last_receipt_hash = excluded.last_receipt_hash
+            """,
+            (
+                record.agent_id,
+                json.dumps(record.traits, sort_keys=True),
+                record.body,
+                record.memory_anchor,
+                json.dumps(record.capabilities, sort_keys=True),
+                record.state,
+                record.generation,
+                record.created_at,
+                record.last_receipt_hash,
+            ),
+        )
+
     def _receipt(
         self,
+        conn: sqlite3.Connection,
         operation: str,
         record: AgentRecord,
         detail: dict[str, Any],
@@ -256,4 +483,22 @@ class LineageRuntime:
         }
         receipt["receipt_hash"] = stable_hash(receipt)
         record.last_receipt_hash = receipt["receipt_hash"]
+        self._save_agent(conn, record)
+        conn.execute(
+            """
+            INSERT INTO receipts (
+                receipt_hash, agent_id, operation, generation, state,
+                payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                receipt["receipt_hash"],
+                record.agent_id,
+                operation,
+                record.generation,
+                record.state,
+                json.dumps(receipt, sort_keys=True),
+                receipt["time"],
+            ),
+        )
         return receipt
