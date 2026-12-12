@@ -1,0 +1,72 @@
+name: Lineage Runtime
+
+on:
+  push:
+    branches:
+      - main
+      - return-agent-lineages-2026
+  pull_request:
+    paths:
+      - "runtime/**"
+      - "server/organism_bots_server.py"
+      - "registries/agent-lineages.registry.json"
+      - "mcp/organism-bots.mcp.json"
+      - "tests/test_lineage_runtime.py"
+      - ".github/workflows/lineage-runtime.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  lineage-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile runtime and server
+        run: |
+          python -m py_compile runtime/lineages.py server/organism_bots_server.py
+
+      - name: Validate lineage registry JSON
+        run: |
+          python -m json.tool registries/agent-lineages.registry.json >/dev/null
+          python -m json.tool mcp/organism-bots.mcp.json >/dev/null
+
+      - name: Run lineage lifecycle tests
+        run: |
+          python -m unittest -v tests.test_lineage_runtime
+
+      - name: Server smoke test
+        env:
+          ORGANISM_BOTS_STATE_DB: /tmp/organism-bots-ci.sqlite3
+        run: |
+          python server/organism_bots_server.py --host 127.0.0.1 --port 8766 >/tmp/organism-bots.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            if python - <<'PY'
+import json
+import urllib.request
+with urllib.request.urlopen("http://127.0.0.1:8766/health", timeout=1) as response:
+    payload = json.load(response)
+assert payload["status"] == "ok"
+assert payload["lineage_count"] >= 1
+assert payload["execution_boundary"] == "no_arbitrary_host_execution"
+PY
+            then
+              exit 0
+            fi
+            sleep 0.25
+          done
+          cat /tmp/organism-bots.log
+          exit 1

@@ -17,6 +17,11 @@
       "uri": "nova://organism-bots/readiness",
       "name": "Product Readiness Guide",
       "path": "docs/PRODUCT_READINESS.md"
+    },
+    {
+      "uri": "nova://organism-bots/lineages",
+      "name": "Agent Lineage Registry",
+      "path": "registries/agent-lineages.registry.json"
     }
   ],
   "tools": [
@@ -67,7 +72,80 @@
         "target_level": "string"
       },
       "output": "Launch readiness report with gaps and promotion gates."
+    },
+    {
+      "name": "organism_bots.lineages.list",
+      "input_schema": {},
+      "output": "List registered composable lineage traits and readiness levels."
+    },
+    {
+      "name": "organism_bots.lineages.instantiate",
+      "input_schema": {
+        "agent_id": "string?",
+        "traits": "string[]",
+        "body": "string",
+        "memory_anchor": "string",
+        "capabilities": "string[]"
+      },
+      "output": "Create a persistent lineage agent and return a hash-linked creation receipt."
+    },
+    {
+      "name": "organism_bots.lineages.transition",
+      "input_schema": {
+        "agent_id": "string",
+        "target_state": "string",
+        "reason": "string?"
+      },
+      "output": "Transition lifecycle state and revoke privileged authority when state is not active."
+    },
+    {
+      "name": "organism_bots.lineages.checkpoint",
+      "input_schema": {
+        "agent_id": "string"
+      },
+      "output": "Create a continuity checkpoint with snapshot and receipt hashes."
+    },
+    {
+      "name": "organism_bots.lineages.resurrect",
+      "input_schema": {
+        "agent_id": "string"
+      },
+      "output": "Resurrect an Undead/Phoenix lineage without implicitly restoring causal authority."
+    },
+    {
+      "name": "organism_bots.lineages.authorize",
+      "input_schema": {
+        "agent_id": "string",
+        "capability": "string"
+      },
+      "output": "Evaluate whether a named capability is currently authorized."
+    },
+    {
+      "name": "organism_bots.lineages.grant",
+      "input_schema": {
+        "agent_id": "string",
+        "capability": "string"
+      },
+      "output": "Explicitly grant a named capability to an active agent."
+    },
+    {
+      "name": "organism_bots.lineages.revoke",
+      "input_schema": {
+        "agent_id": "string",
+        "capability": "string"
+      },
+      "output": "Explicitly revoke a named capability and emit a receipt."
     }
   ],
-  "proof_gates": ["bot id exists", "operator scope recorded", "task receipt created", "artifact hash verified", "launch level declared"]
+  "proof_gates": [
+    "bot id exists",
+    "operator scope recorded",
+    "task receipt created",
+    "artifact hash verified",
+    "launch level declared",
+    "lineage state persists across restart",
+    "degraded and terminated states revoke privileged authority",
+    "resurrection does not restore authority implicitly",
+    "lineage receipts form a hash chain"
+  ]
 }
